@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: queue-worker
+  namespace: job-queue-demo
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: queue-worker
+  template:
+    metadata:
+      labels:
+        app: queue-worker
+    spec:
+      containers:
+        - name: worker
+          image: ghcr.io/percival10299/kubernetes-job-queue:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/app/worker"]
+          args: ["--id", "$(POD_NAME)", "--poll=2s"]
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: MYSQL_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: job-queue-db
+                  key: dsn
