@@ -86,6 +86,8 @@ lease renewal; tasks that outlast the lease cannot complete.
 Workers require MySQL's `SYSDATE` to advance during a statement (the default);
 they refuse to start if `sysdate-is-now` is enabled. This prevents a statement
 blocked on a database lock from completing a lease after it expires.
+MySQL deadlock errors are retried a bounded number of times; other database
+errors are returned immediately.
 
 The CLI processes one job by default. Run it continuously with
 `./worker --id worker-a --poll=2s`. The optional `--processing-delay` flag is

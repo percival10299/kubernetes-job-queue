@@ -9,13 +9,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 )
 
 type job struct {
@@ -27,7 +28,18 @@ type job struct {
 const leaseDuration = 30 * time.Second
 
 func claim(ctx context.Context, db *sql.DB, workerID string) (job, bool, error) {
-	tx, err := db.BeginTx(ctx, nil)
+	var j job
+	var claimed bool
+	err := retryDeadlocks(ctx, func() error {
+		var err error
+		j, claimed, err = claimOnce(ctx, db, workerID)
+		return err
+	})
+	return j, claimed, err
+}
+
+func claimOnce(ctx context.Context, db *sql.DB, workerID string) (job, bool, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return job{}, false, fmt.Errorf("begin transaction: %w", err)
 	}
@@ -81,36 +93,55 @@ func claimInTx(ctx context.Context, tx *sql.Tx, workerID string) (job, bool, err
 }
 
 func failExpiredJobs(ctx context.Context, db *sql.DB) error {
-	_, err := db.ExecContext(ctx,
-		`UPDATE jobs SET status = 'failed', claim_token = NULL, lease_until = NULL
-		 WHERE status = 'running' AND attempt_count >= max_attempts
-		   AND lease_until <= UTC_TIMESTAMP(6)`)
-	if err != nil {
-		return fmt.Errorf("fail expired jobs: %w", err)
-	}
-	return nil
+	return retryDeadlocks(ctx, func() error {
+		_, err := db.ExecContext(ctx,
+			`UPDATE jobs SET status = 'failed', claim_token = NULL, lease_until = NULL
+			 WHERE status = 'running' AND attempt_count >= max_attempts
+			   AND lease_until <= UTC_TIMESTAMP(6)`)
+		if err != nil {
+			return fmt.Errorf("fail expired jobs: %w", err)
+		}
+		return nil
+	})
 }
 
 func complete(ctx context.Context, db *sql.DB, workerID string, j job) error {
 	hash := sha256.Sum256([]byte(j.payload))
-	// SYSDATE advances during lock waits, unlike statement-start UTC_TIMESTAMP.
-	result, err := db.ExecContext(ctx,
-		`UPDATE jobs SET status = 'succeeded', result = ?, claim_token = NULL, lease_until = NULL
-		 WHERE id = ? AND status = 'running' AND claimed_by = ? AND claim_token = ?
-		   AND TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', lease_until)
-		       > UNIX_TIMESTAMP(SYSDATE(6)) * 1000000`,
-		fmt.Sprintf("%x", hash), j.id, workerID, j.token)
-	if err != nil {
-		return fmt.Errorf("complete job %d: %w", j.id, err)
+	return retryDeadlocks(ctx, func() error {
+		// SYSDATE advances during lock waits, unlike statement-start UTC_TIMESTAMP.
+		result, err := db.ExecContext(ctx,
+			`UPDATE jobs SET status = 'succeeded', result = ?, claim_token = NULL, lease_until = NULL
+			 WHERE id = ? AND status = 'running' AND claimed_by = ? AND claim_token = ?
+			   AND TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', lease_until)
+			       > UNIX_TIMESTAMP(SYSDATE(6)) * 1000000`,
+			fmt.Sprintf("%x", hash), j.id, workerID, j.token)
+		if err != nil {
+			return fmt.Errorf("complete job %d: %w", j.id, err)
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("check completion of job %d: %w", j.id, err)
+		}
+		if affected != 1 {
+			return fmt.Errorf("complete job %d: claim is no longer valid for %s", j.id, workerID)
+		}
+		return nil
+	})
+}
+
+func retryDeadlocks(ctx context.Context, operation func() error) error {
+	const maxAttempts = 6
+	for attempt := 1; ; attempt++ {
+		err := operation()
+		var mysqlErr *mysql.MySQLError
+		if !errors.As(err, &mysqlErr) || mysqlErr.Number != 1213 || attempt == maxAttempts {
+			return err
+		}
+		log.Printf("MySQL deadlock; retrying (attempt %d of %d)", attempt+1, maxAttempts)
+		if !wait(ctx, time.Duration(attempt)*10*time.Millisecond) {
+			return fmt.Errorf("retry after MySQL deadlock: %w", ctx.Err())
+		}
 	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("check completion of job %d: %w", j.id, err)
-	}
-	if affected != 1 {
-		return fmt.Errorf("complete job %d: claim is no longer valid for %s", j.id, workerID)
-	}
-	return nil
 }
 
 func validateDatabaseClock(ctx context.Context, db *sql.DB) error {

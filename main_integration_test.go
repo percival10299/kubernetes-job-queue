@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -113,7 +114,12 @@ func testWorkerRace(t *testing.T, jobs, workers int) {
 			<-start
 			cmd := exec.CommandContext(ctx, binary, "--id", worker)
 			cmd.Env = append(os.Environ(), "MYSQL_DSN="+dsn)
-			output, err := cmd.CombinedOutput()
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			output, err := cmd.Output()
+			if err != nil {
+				err = fmt.Errorf("%w: %s", err, stderr.String())
+			}
 			results <- result{worker, strings.TrimSpace(string(output)), err}
 		}()
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -63,10 +64,12 @@ func TestSubmitProcessAndRetrieve(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		cmd := exec.CommandContext(ctx, binary, "--id", "integration-worker")
 		cmd.Env = append(os.Environ(), "MYSQL_DSN="+dsn)
-		output, err := cmd.CombinedOutput()
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		output, err := cmd.Output()
 		cancel()
 		if err != nil || strings.TrimSpace(string(output)) != fmt.Sprintf("claimed job %d", submitted.ID) {
-			t.Fatalf("run worker: %v, output=%q", err, output)
+			t.Fatalf("run worker: %v, output=%q stderr=%q", err, output, stderr.String())
 		}
 		assertJobResponse(t, url, "succeeded", tc.hash)
 	}
